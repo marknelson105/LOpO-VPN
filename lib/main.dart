@@ -1,7 +1,7 @@
 import 'package:flutter/material.dart';
 
 import 'state/app_state.dart';
-import 'ui/home_page.dart';
+import 'custom/simple_ui/custom_entry_shell.dart';
 import 'ui/setup_wizard.dart';
 import 'ui/theme.dart';
 
@@ -54,7 +54,9 @@ class _Root extends StatelessWidget {
     final needsSetup = AppScope.of(context).needsSetup;
     return AnimatedSwitcher(
       duration: const Duration(milliseconds: 300),
-      child: needsSetup ? const SetupWizard(key: ValueKey('setup')) : const HomePage(key: ValueKey('home')),
+      child: needsSetup
+          ? const SetupWizard(key: ValueKey('setup'))
+          : const CustomEntryShell(key: ValueKey('home')),
     );
   }
 }
