@@ -12,6 +12,7 @@ cd "$(dirname "$0")"
 
 VERSION=16.0.3
 BASE="https://dist.torproject.org/torbrowser/$VERSION"
+ARCHIVE_BASE="https://archive.torproject.org/tor-package-archive/torbrowser/$VERSION"
 JNI=../android/app/src/main/jniLibs
 ASSETS=../android/app/src/main/assets
 
@@ -28,7 +29,11 @@ trap 'rm -rf "$TMP"' EXIT
 for arch in aarch64 armv7 x86_64; do
   file="tor-expert-bundle-android-$arch-$VERSION.tar.gz"
   echo "fetching $file"
-  curl -fsSL -o "$TMP/$file" "$BASE/$file"
+  if ! curl -fsSL -o "$TMP/$file" "$BASE/$file"; then
+    rm -f "$TMP/$file"
+    echo "primary mirror failed, trying archive for $file"
+    curl -fsSL -o "$TMP/$file" "$ARCHIVE_BASE/$file"
+  fi
   echo "${SHA[$arch]}  $TMP/$file" | sha256sum -c --quiet -
   mkdir -p "$TMP/$arch" "$JNI/${ABI[$arch]}"
   tar -xzf "$TMP/$file" -C "$TMP/$arch"
