@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
 import '../../models/settings.dart';
 import '../../services/vpn_channel.dart';
@@ -10,6 +11,7 @@ import '../../ui/home_page.dart';
 import '../../ui/theme.dart';
 import '../smart_connect/network_cache.dart';
 import '../smart_connect/smart_connector.dart';
+import '../smart_connect/smart_logger.dart';
 import 'simple_strings_fa.dart';
 
 /// Connected accent colour, consistent with the main status card.
@@ -92,6 +94,23 @@ class _SimpleHomePageState extends State<SimpleHomePage>
         builder: (_) => const Directionality(
           textDirection: TextDirection.ltr,
           child: HomePage(),
+        ),
+      ),
+    );
+  }
+
+  void _openLogSheet(BuildContext context) {
+    final messenger = ScaffoldMessenger.of(context);
+    showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      useSafeArea: true,
+      showDragHandle: true,
+      builder: (_) => Directionality(
+        textDirection: TextDirection.rtl,
+        child: _SmartLogSheet(
+          logger: _smartController.logger,
+          messenger: messenger,
         ),
       ),
     );
@@ -187,6 +206,11 @@ class _SimpleHomePageState extends State<SimpleHomePage>
           ],
         ),
         actions: [
+          IconButton(
+            tooltip: SimpleStringsFa.connectionLogTitle,
+            icon: const Icon(Icons.article_outlined),
+            onPressed: () => _openLogSheet(context),
+          ),
           IconButton(
             tooltip: isDark
                 ? SimpleStringsFa.switchToLight
@@ -909,6 +933,209 @@ class _ConnectionInfoCard extends StatelessWidget {
           ],
         ),
       ),
+    );
+  }
+}
+
+class _SmartLogSheet extends StatelessWidget {
+  final SmartLogger logger;
+  final ScaffoldMessengerState messenger;
+
+  const _SmartLogSheet({
+    required this.logger,
+    required this.messenger,
+  });
+
+  Future<void> _copyReport() async {
+    await Clipboard.setData(ClipboardData(text: logger.exportText()));
+    messenger
+      ..hideCurrentSnackBar()
+      ..showSnackBar(
+        const SnackBar(
+          content: Text(SimpleStringsFa.logCopiedSnack),
+          duration: Duration(seconds: 2),
+        ),
+      );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+
+    return FractionallySizedBox(
+      heightFactor: 0.72,
+      child: ListenableBuilder(
+        listenable: logger,
+        builder: (context, _) {
+          final entries = logger.entries;
+          return Padding(
+            padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Row(
+                  children: [
+                    Icon(
+                      Icons.article_outlined,
+                      size: 22,
+                      color: scheme.primary,
+                    ),
+                    const SizedBox(width: 8),
+                    Text(
+                      SimpleStringsFa.connectionLogTitle,
+                      style: theme.textTheme.titleMedium?.copyWith(
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                    const Spacer(),
+                    Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 10,
+                        vertical: 3,
+                      ),
+                      decoration: BoxDecoration(
+                        color: scheme.secondaryContainer,
+                        borderRadius: BorderRadius.circular(12),
+                      ),
+                      child: Text(
+                        SimpleStringsFa.logLinesCount(entries.length),
+                        style: theme.textTheme.labelSmall?.copyWith(
+                          color: scheme.onSecondaryContainer,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 12),
+                Expanded(
+                  child: Container(
+                    decoration: BoxDecoration(
+                      color: scheme.surfaceContainerLowest,
+                      borderRadius: BorderRadius.circular(kCardRadius),
+                      border: Border.all(
+                        color: scheme.outlineVariant.withValues(alpha: 0.75),
+                        width: 0.75,
+                      ),
+                    ),
+                    clipBehavior: Clip.antiAlias,
+                    child: entries.isEmpty
+                        ? Center(
+                            child: Padding(
+                              padding: const EdgeInsets.all(24),
+                              child: Text(
+                                SimpleStringsFa.connectionLogEmpty,
+                                textAlign: TextAlign.center,
+                                style: theme.textTheme.bodyMedium?.copyWith(
+                                  color: scheme.onSurfaceVariant,
+                                ),
+                              ),
+                            ),
+                          )
+                        : Directionality(
+                            textDirection: TextDirection.ltr,
+                            child: ListView.separated(
+                              padding: const EdgeInsets.all(12),
+                              itemCount: entries.length,
+                              separatorBuilder: (_, _) => Divider(
+                                height: 10,
+                                color: scheme.outlineVariant.withValues(
+                                  alpha: 0.35,
+                                ),
+                              ),
+                              itemBuilder: (context, index) => _SmartLogRow(
+                                entry: entries[index],
+                              ),
+                            ),
+                          ),
+                  ),
+                ),
+                const SizedBox(height: 12),
+                Row(
+                  children: [
+                    Expanded(
+                      child: FilledButton.icon(
+                        onPressed: entries.isEmpty ? null : _copyReport,
+                        icon: const Icon(Icons.copy_rounded, size: 18),
+                        label: const Text(SimpleStringsFa.copyLogButton),
+                      ),
+                    ),
+                    const SizedBox(width: 10),
+                    OutlinedButton.icon(
+                      onPressed: entries.isEmpty ? null : logger.clear,
+                      icon: const Icon(Icons.delete_outline_rounded, size: 18),
+                      label: const Text(SimpleStringsFa.clearLogButton),
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          );
+        },
+      ),
+    );
+  }
+}
+
+class _SmartLogRow extends StatelessWidget {
+  final SmartLogEntry entry;
+
+  const _SmartLogRow({required this.entry});
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+
+    final levelColor = switch (entry.level) {
+      SmartLogLevel.ok => _connectedGreen,
+      SmartLogLevel.warn => const Color(0xFFD97706),
+      SmartLogLevel.err => scheme.error,
+      SmartLogLevel.info => scheme.primary,
+    };
+
+    return Row(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text(
+          entry.formattedTime,
+          style: theme.textTheme.bodySmall?.copyWith(
+            fontFamily: 'monospace',
+            fontSize: 11,
+            color: scheme.onSurfaceVariant,
+          ),
+        ),
+        const SizedBox(width: 6),
+        Container(
+          padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1),
+          decoration: BoxDecoration(
+            color: levelColor.withValues(alpha: 0.14),
+            borderRadius: BorderRadius.circular(4),
+          ),
+          child: Text(
+            entry.level.tag,
+            style: theme.textTheme.labelSmall?.copyWith(
+              fontFamily: 'monospace',
+              fontSize: 10,
+              fontWeight: FontWeight.w700,
+              color: levelColor,
+            ),
+          ),
+        ),
+        const SizedBox(width: 8),
+        Expanded(
+          child: Text(
+            entry.message,
+            style: theme.textTheme.bodySmall?.copyWith(
+              fontFamily: 'monospace',
+              fontSize: 11.5,
+              height: 1.35,
+              color: scheme.onSurface,
+            ),
+          ),
+        ),
+      ],
     );
   }
 }

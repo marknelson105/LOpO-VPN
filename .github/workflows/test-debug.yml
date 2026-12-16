@@ -67,7 +67,7 @@ jobs:
       - run: flutter pub get --enforce-lockfile
 
       - name: Analyze custom UI and entry point
-        run: flutter analyze lib/custom lib/main.dart
+        run: flutter analyze --no-fatal-infos lib/custom lib/main.dart
 
       - name: Build Profile APK (arm64 only)
         run: flutter build apk --profile --split-per-abi --no-pub

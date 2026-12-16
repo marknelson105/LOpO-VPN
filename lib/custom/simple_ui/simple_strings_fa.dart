@@ -54,6 +54,16 @@ abstract final class SimpleStringsFa {
   static const smartCancelSemantics = 'توقف اتصال هوشمند';
   static const smartFailureTitle = 'اتصال هوشمند ناموفق بود';
 
+  // Diagnostic log sheet
+  static const connectionLogTitle = 'گزارش اتصال';
+  static const connectionLogEmpty =
+      'هنوز گزارشی ثبت نشده است. با شروع اتصال هوشمند، مراحل اینجا نمایش داده می‌شوند.';
+  static const copyLogButton = 'کپی گزارش';
+  static const clearLogButton = 'پاک کردن';
+  static const logCopiedSnack = 'گزارش اتصال کپی شد';
+
+  static String logLinesCount(int count) => '$count خط';
+
   static String smartStepProgress(int current, int total) =>
       'مرحله $current از $total';
 
