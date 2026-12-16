@@ -8,12 +8,15 @@ import '../../state/app_state.dart';
 import '../../ui/format.dart';
 import '../../ui/home_page.dart';
 import '../../ui/theme.dart';
+import '../smart_connect/network_cache.dart';
+import '../smart_connect/smart_connector.dart';
 import 'simple_strings_fa.dart';
 
 /// Connected accent colour, consistent with the main status card.
 const _connectedGreen = Color(0xFF1FA463);
 
-/// Minimal, modern Persian (RTL) home screen built on top of [AppState].
+/// Minimal, modern Persian (RTL) home screen powered by [SmartConnectController]
+/// and [AppState].
 class SimpleHomePage extends StatefulWidget {
   const SimpleHomePage({super.key});
 
@@ -25,6 +28,7 @@ class _SimpleHomePageState extends State<SimpleHomePage>
     with SingleTickerProviderStateMixin {
   Timer? _durationTicker;
   late final AnimationController _pulseController;
+  late final SmartConnectController _smartController;
 
   @override
   void initState() {
@@ -33,6 +37,8 @@ class _SimpleHomePageState extends State<SimpleHomePage>
       vsync: this,
       duration: const Duration(milliseconds: 1600),
     );
+    _smartController = SmartConnectController()
+      ..addListener(_onSmartStateChanged);
     _durationTicker = Timer.periodic(const Duration(seconds: 1), (_) {
       if (mounted && AppScope.read(context).isConnected) {
         setState(() {});
@@ -40,21 +46,32 @@ class _SimpleHomePageState extends State<SimpleHomePage>
     });
   }
 
-  @override
-  void didChangeDependencies() {
-    super.didChangeDependencies();
-    final isBusy = AppScope.of(context).isBusy;
-    if (isBusy && !_pulseController.isAnimating) {
+  void _onSmartStateChanged() {
+    if (!mounted) return;
+    _syncPulse(AppScope.read(context).isBusy || _smartController.isRunning);
+    setState(() {});
+  }
+
+  void _syncPulse(bool active) {
+    if (active && !_pulseController.isAnimating) {
       _pulseController.repeat();
-    } else if (!isBusy && _pulseController.isAnimating) {
+    } else if (!active && _pulseController.isAnimating) {
       _pulseController.stop();
       _pulseController.reset();
     }
   }
 
   @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _syncPulse(AppScope.of(context).isBusy || _smartController.isRunning);
+  }
+
+  @override
   void dispose() {
     _durationTicker?.cancel();
+    _smartController.removeListener(_onSmartStateChanged);
+    _smartController.dispose();
     _pulseController.dispose();
     super.dispose();
   }
@@ -67,6 +84,9 @@ class _SimpleHomePageState extends State<SimpleHomePage>
   }
 
   void _openAdvancedMode(BuildContext context) {
+    if (_smartController.isRunning) {
+      unawaited(_smartController.cancel(AppScope.read(context)));
+    }
     Navigator.of(context).push(
       MaterialPageRoute<void>(
         builder: (_) => const Directionality(
@@ -77,43 +97,76 @@ class _SimpleHomePageState extends State<SimpleHomePage>
     );
   }
 
+  void _onPrimaryButtonTap(AppState state) {
+    if (_smartController.isRunning) {
+      unawaited(_smartController.cancel(state));
+      return;
+    }
+    if (state.status == VpnStatus.disconnected) {
+      unawaited(_smartController.start(state));
+      return;
+    }
+    _smartController.clearFailure();
+    unawaited(state.disconnect());
+  }
+
   @override
   Widget build(BuildContext context) {
     final state = AppScope.of(context);
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
     final isDark = theme.brightness == Brightness.dark;
-    final failed =
-        state.status == VpnStatus.disconnected && state.error != null;
+    final smartRunning = _smartController.isRunning;
+    final smartFailed =
+        !smartRunning &&
+        state.status == VpnStatus.disconnected &&
+        _smartController.lastFailureFa != null;
+    final rawFailed =
+        !smartRunning &&
+        !smartFailed &&
+        state.status == VpnStatus.disconnected &&
+        state.error != null;
+    final anyFailed = smartFailed || rawFailed;
 
-    final (statusTitle, statusSubtitle) = switch (state.status) {
-      VpnStatus.connected => (
-        SimpleStringsFa.statusConnected,
-        state.exitDetail ?? SimpleStringsFa.tapToDisconnect,
-      ),
-      VpnStatus.connecting => (
-        state.connectedAt == null
-            ? SimpleStringsFa.statusConnecting
-            : SimpleStringsFa.statusReconnecting,
-        state.exitDetail ?? SimpleStringsFa.tapToCancel,
-      ),
-      VpnStatus.disconnecting => (
-        SimpleStringsFa.statusDisconnecting,
-        SimpleStringsFa.stoppingTunnel,
-      ),
-      VpnStatus.disconnected when failed => (
-        SimpleStringsFa.statusFailed,
-        SimpleStringsFa.tapToConnect,
-      ),
-      VpnStatus.disconnected => (
-        SimpleStringsFa.statusDisconnected,
-        SimpleStringsFa.tapToConnect,
-      ),
-    };
+    final (statusTitle, statusSubtitle) = smartRunning
+        ? (
+            _smartController.isScanning
+                ? SimpleStringsFa.smartScanningTitle
+                : SimpleStringsFa.smartConnectingTitle,
+            _smartController.statusMessageFa ?? SimpleStringsFa.smartTapToStop,
+          )
+        : switch (state.status) {
+            VpnStatus.connected => (
+              SimpleStringsFa.statusConnected,
+              state.exitDetail ?? SimpleStringsFa.tapToDisconnect,
+            ),
+            VpnStatus.connecting => (
+              state.connectedAt == null
+                  ? SimpleStringsFa.statusConnecting
+                  : SimpleStringsFa.statusReconnecting,
+              state.exitDetail ?? SimpleStringsFa.tapToCancel,
+            ),
+            VpnStatus.disconnecting => (
+              SimpleStringsFa.statusDisconnecting,
+              SimpleStringsFa.stoppingTunnel,
+            ),
+            VpnStatus.disconnected when smartFailed => (
+              SimpleStringsFa.smartFailureTitle,
+              SimpleStringsFa.smartTapToConnect,
+            ),
+            VpnStatus.disconnected when rawFailed => (
+              SimpleStringsFa.statusFailed,
+              SimpleStringsFa.smartTapToConnect,
+            ),
+            VpnStatus.disconnected => (
+              SimpleStringsFa.statusDisconnected,
+              SimpleStringsFa.smartTapToConnect,
+            ),
+          };
 
-    final statusColor = state.isConnected
+    final statusColor = !smartRunning && state.isConnected
         ? _connectedGreen
-        : (failed ? scheme.error : scheme.onSurface);
+        : (anyFailed ? scheme.error : scheme.onSurface);
 
     return Scaffold(
       appBar: AppBar(
@@ -172,21 +225,23 @@ class _SimpleHomePageState extends State<SimpleHomePage>
                 mainAxisAlignment: MainAxisAlignment.spaceBetween,
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
-                  if (state.needsReconnect)
+                  if (!smartRunning && state.needsReconnect)
                     _ReconnectBanner(onApply: state.reconnect)
                   else
                     const SizedBox(height: 4),
 
-                  // Center hero area: power button, status, duration and error box.
+                  // Center hero area: power button, status, smart progress, duration and error box.
                   Padding(
-                    padding: const EdgeInsets.symmetric(vertical: 24),
+                    padding: const EdgeInsets.symmetric(vertical: 20),
                     child: Column(
                       mainAxisSize: MainAxisSize.min,
                       children: [
                         _ConnectButton(
                           status: state.status,
+                          smartRunning: smartRunning,
+                          isScanning: _smartController.isScanning,
                           pulseAnimation: _pulseController,
-                          onTap: state.toggle,
+                          onTap: () => _onPrimaryButtonTap(state),
                         ),
                         const SizedBox(height: 24),
                         Text(
@@ -205,7 +260,13 @@ class _SimpleHomePageState extends State<SimpleHomePage>
                             color: scheme.onSurfaceVariant,
                           ),
                         ),
-                        if (state.isConnected && state.connectedAt != null) ...[
+                        if (smartRunning) ...[
+                          const SizedBox(height: 16),
+                          _SmartProgressCard(controller: _smartController),
+                        ],
+                        if (!smartRunning &&
+                            state.isConnected &&
+                            state.connectedAt != null) ...[
                           const SizedBox(height: 14),
                           _DurationChip(
                             duration: DateTime.now().difference(
@@ -213,7 +274,12 @@ class _SimpleHomePageState extends State<SimpleHomePage>
                             ),
                           ),
                         ],
-                        if (failed && state.error != null) ...[
+                        if (smartFailed) ...[
+                          const SizedBox(height: 18),
+                          _SmartFailureCard(
+                            message: _smartController.lastFailureFa!,
+                          ),
+                        ] else if (rawFailed && state.error != null) ...[
                           const SizedBox(height: 18),
                           _ErrorCard(rawError: state.error!),
                         ],
@@ -222,11 +288,154 @@ class _SimpleHomePageState extends State<SimpleHomePage>
                   ),
 
                   // Bottom information card: active mode, ping and quick speed test.
-                  _ConnectionInfoCard(state: state),
+                  _ConnectionInfoCard(state: state, smartRunning: smartRunning),
                 ],
               ),
             ),
           ),
+        ),
+      ),
+    );
+  }
+}
+
+class _SmartProgressCard extends StatelessWidget {
+  final SmartConnectController controller;
+
+  const _SmartProgressCard({required this.controller});
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final total = controller.totalSteps;
+    final current = controller.currentStep;
+    final progressValue =
+        !controller.isScanning && total > 0 && current > 0
+            ? (current / total).clamp(0.0, 1.0)
+            : null;
+    final networkKey = controller.activeNetworkKey;
+
+    return Card(
+      margin: EdgeInsets.zero,
+      elevation: 0,
+      color: scheme.surfaceContainer,
+      shape: roundedShape(
+        kCardRadius,
+        side: BorderSide(
+          color: scheme.outlineVariant.withValues(alpha: 0.75),
+          width: 0.75,
+        ),
+      ),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Row(
+              children: [
+                Icon(
+                  controller.isScanning
+                      ? Icons.radar_rounded
+                      : Icons.auto_awesome_rounded,
+                  size: 18,
+                  color: scheme.primary,
+                ),
+                const SizedBox(width: 8),
+                if (total > 0 && current > 0)
+                  Text(
+                    SimpleStringsFa.smartStepProgress(current, total),
+                    style: theme.textTheme.labelLarge?.copyWith(
+                      fontWeight: FontWeight.w600,
+                      color: scheme.onSurface,
+                    ),
+                  ),
+                const Spacer(),
+                if (networkKey != null)
+                  Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 8,
+                      vertical: 2,
+                    ),
+                    decoration: BoxDecoration(
+                      color: scheme.secondaryContainer,
+                      borderRadius: BorderRadius.circular(8),
+                    ),
+                    child: Text(
+                      NetworkCache.labelFa(networkKey),
+                      style: theme.textTheme.labelSmall?.copyWith(
+                        color: scheme.onSecondaryContainer,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ),
+              ],
+            ),
+            const SizedBox(height: 10),
+            ClipRRect(
+              borderRadius: BorderRadius.circular(6),
+              child: LinearProgressIndicator(
+                value: progressValue,
+                minHeight: 5,
+              ),
+            ),
+            const SizedBox(height: 8),
+            Text(
+              SimpleStringsFa.smartTapToStop,
+              textAlign: TextAlign.center,
+              style: theme.textTheme.labelSmall?.copyWith(
+                color: scheme.onSurfaceVariant,
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _SmartFailureCard extends StatelessWidget {
+  final String message;
+
+  const _SmartFailureCard({required this.message});
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+
+    return Card(
+      margin: EdgeInsets.zero,
+      elevation: 0,
+      color: scheme.errorContainer.withValues(alpha: 0.65),
+      shape: roundedShape(
+        kCardRadius,
+        side: BorderSide(
+          color: scheme.error.withValues(alpha: 0.35),
+          width: 0.8,
+        ),
+      ),
+      child: Padding(
+        padding: const EdgeInsets.all(14),
+        child: Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Icon(
+              Icons.error_outline_rounded,
+              color: scheme.error,
+              size: 22,
+            ),
+            const SizedBox(width: 10),
+            Expanded(
+              child: Text(
+                message,
+                style: theme.textTheme.bodyMedium?.copyWith(
+                  color: scheme.onErrorContainer,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+            ),
+          ],
         ),
       ),
     );
@@ -278,11 +487,15 @@ class _ReconnectBanner extends StatelessWidget {
 
 class _ConnectButton extends StatefulWidget {
   final VpnStatus status;
+  final bool smartRunning;
+  final bool isScanning;
   final Animation<double> pulseAnimation;
   final VoidCallback onTap;
 
   const _ConnectButton({
     required this.status,
+    required this.smartRunning,
+    required this.isScanning,
     required this.pulseAnimation,
     required this.onTap,
   });
@@ -299,27 +512,30 @@ class _ConnectButtonState extends State<_ConnectButton> {
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
-    final isConnected = widget.status == VpnStatus.connected;
     final isBusy =
+        widget.smartRunning ||
         widget.status == VpnStatus.connecting ||
         widget.status == VpnStatus.disconnecting;
+    final isConnected = !widget.smartRunning && widget.status == VpnStatus.connected;
 
-    final (Color fill, Color iconColor) = switch (widget.status) {
-      VpnStatus.connected => (_connectedGreen, Colors.white),
-      VpnStatus.disconnected => (
-        scheme.primaryContainer,
-        scheme.onPrimaryContainer,
-      ),
-      VpnStatus.connecting ||
-      VpnStatus.disconnecting => (scheme.primary, scheme.onPrimary),
-    };
+    final (Color fill, Color iconColor) = isBusy
+        ? (scheme.primary, scheme.onPrimary)
+        : isConnected
+        ? (_connectedGreen, Colors.white)
+        : (scheme.primaryContainer, scheme.onPrimaryContainer);
 
-    final semanticsLabel = switch (widget.status) {
-      VpnStatus.disconnected => SimpleStringsFa.connectSemantics,
-      VpnStatus.connected => SimpleStringsFa.disconnectSemantics,
-      VpnStatus.connecting ||
-      VpnStatus.disconnecting => SimpleStringsFa.cancelSemantics,
-    };
+    final semanticsLabel = widget.smartRunning
+        ? SimpleStringsFa.smartCancelSemantics
+        : switch (widget.status) {
+            VpnStatus.disconnected => SimpleStringsFa.smartConnectSemantics,
+            VpnStatus.connected => SimpleStringsFa.disconnectSemantics,
+            VpnStatus.connecting ||
+            VpnStatus.disconnecting => SimpleStringsFa.cancelSemantics,
+          };
+
+    final iconData = widget.isScanning
+        ? Icons.radar_rounded
+        : Icons.power_settings_new_rounded;
 
     return Semantics(
       button: true,
@@ -402,7 +618,7 @@ class _ConnectButtonState extends State<_ConnectButton> {
                         duration: const Duration(milliseconds: 500),
                         curve: Curves.easeOutBack,
                         child: Icon(
-                          Icons.power_settings_new_rounded,
+                          iconData,
                           size: 62,
                           color: iconColor,
                         ),
@@ -545,8 +761,12 @@ class _ErrorCard extends StatelessWidget {
 
 class _ConnectionInfoCard extends StatelessWidget {
   final AppState state;
+  final bool smartRunning;
 
-  const _ConnectionInfoCard({required this.state});
+  const _ConnectionInfoCard({
+    required this.state,
+    required this.smartRunning,
+  });
 
   @override
   Widget build(BuildContext context) {
@@ -667,7 +887,7 @@ class _ConnectionInfoCard extends StatelessWidget {
             ),
             const SizedBox(height: 16),
             FilledButton.tonalIcon(
-              onPressed: state.isConnected && !state.pinging
+              onPressed: !smartRunning && state.isConnected && !state.pinging
                   ? state.testPing
                   : null,
               icon: state.pinging

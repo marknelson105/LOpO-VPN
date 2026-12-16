@@ -45,6 +45,18 @@ abstract final class SimpleStringsFa {
   static const testSpeedButton = 'تست سرعت اتصال';
   static const technicalErrorLabel = 'جزئیات فنی:';
 
+  // Smart Connect
+  static const smartConnectingTitle = 'اتصال هوشمند…';
+  static const smartScanningTitle = 'جستجوی IP سالم…';
+  static const smartTapToConnect = 'برای اتصال هوشمند لمس کنید';
+  static const smartTapToStop = 'برای توقف اتصال هوشمند لمس کنید';
+  static const smartConnectSemantics = 'شروع اتصال هوشمند';
+  static const smartCancelSemantics = 'توقف اتصال هوشمند';
+  static const smartFailureTitle = 'اتصال هوشمند ناموفق بود';
+
+  static String smartStepProgress(int current, int total) =>
+      'مرحله $current از $total';
+
   static String pingMillis(int ms) => '$ms میلی‌ثانیه';
 
   /// Readable Persian label for each [ConnectionMode].
