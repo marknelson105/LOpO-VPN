@@ -1,0 +1,89 @@
+# Builds arm64-only BPB core.aar and fetches Iran geo routing assets, then
+# uploads them as workflow artifacts and publishes them to the fixed
+# `native-core-v1` prerelease for direct Gradle downloads.
+name: Export Native Core (arm64)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  export-core:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: stable
+          cache: false
+
+      - name: Build BPB core.aar (arm64 only)
+        working-directory: core
+        env:
+          ANDROID_NDK_HOME: ${{ env.ANDROID_NDK_LATEST_HOME }}
+        run: |
+          set -euo pipefail
+          export ANDROID_HOME="${ANDROID_HOME:-${ANDROID_SDK_ROOT:?Set ANDROID_HOME to the Android SDK}}"
+          export ANDROID_NDK_HOME="${ANDROID_NDK_HOME:-$(ls -d "$ANDROID_HOME"/ndk/* | sort -V | tail -1)}"
+          export GOBIN="$PWD/.bin"
+          export PATH="$GOBIN${JAVA_HOME:+:$JAVA_HOME/bin}:$PATH"
+
+          go install golang.org/x/mobile/cmd/gomobile golang.org/x/mobile/cmd/gobind
+          gomobile init
+
+          mkdir -p ../dist
+          OUT="../dist/core-arm64.aar"
+          # -checklinkname=0: required by wlynxg/anet (matches scripts/build_core.sh)
+          gomobile bind \
+            -target=android/arm64 \
+            -androidapi 24 \
+            -trimpath \
+            -ldflags "-s -w -buildid= -checklinkname=0" \
+            -o "$OUT" \
+            ./xray
+          rm -f "${OUT%.aar}-sources.jar"
+          if [ ! -s "$OUT" ]; then
+            echo "::error::Expected AAR was not created: $OUT"
+            exit 1
+          fi
+          go version
+          ls -lh "$OUT"
+
+      - name: Fetch geoip.dat and geosite.dat
+        run: |
+          set -euo pipefail
+          bash scripts/fetch_geo.sh
+          mkdir -p dist
+          cp android/app/src/main/assets/geoip.dat dist/geoip.dat
+          cp android/app/src/main/assets/geosite.dat dist/geosite.dat
+          ls -lh dist/
+
+      - name: Upload native core artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: native-core-arm64
+          path: |
+            dist/core-arm64.aar
+            dist/geoip.dat
+            dist/geosite.dat
+          if-no-files-found: error
+
+      - name: Publish to fixed native-core-v1 prerelease
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: native-core-v1
+          name: Native Core (arm64)
+          prerelease: true
+          make_latest: false
+          files: |
+            dist/core-arm64.aar
+            dist/geoip.dat
+            dist/geosite.dat
