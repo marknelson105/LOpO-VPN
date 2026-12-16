@@ -12,10 +12,11 @@ import 'smart_logger.dart';
 import 'smart_strategy.dart';
 
 /// Orchestrates multi-step Smart Connect with per-network strategy caching,
-/// diagnostic logging, and a single lightweight, on-demand Cloudflare scan.
+/// diagnostic logging, and on-demand lightweight Cloudflare scans.
 class SmartConnectController extends ChangeNotifier {
   static const _disconnectTimeout = Duration(seconds: 8);
-  static const _scanHardTimeout = Duration(seconds: 18);
+  static const _vlessScanTimeout = Duration(seconds: 18);
+  static const _warpMasqueScanTimeout = Duration(seconds: 15);
   static const _scanStopGrace = Duration(seconds: 2);
   static const _scannerReleaseSettle = Duration(milliseconds: 250);
 
@@ -126,12 +127,18 @@ class SmartConnectController extends ChangeNotifier {
         'Queue (${queue.length}): ${queue.map((s) => s.id).join(' -> ')}',
       );
 
-      final cloudflareIds = {
+      final workerIds = {
         for (final s in queue)
-          if (s.isCloudflareRoute) s.id,
+          if (s.isWorkerRoute) s.id,
       };
-      final triedCloudflareIds = <String>{};
-      var scanAttempted = false;
+      final warpMasqueIds = {
+        for (final s in queue)
+          if (s.isWarpOrMasqueRoute) s.id,
+      };
+      final triedWorkerIds = <String>{};
+      final triedWarpMasqueIds = <String>{};
+      var vlessScanAttempted = false;
+      var warpMasqueScanAttempted = false;
 
       _totalSteps = queue.length;
       _safeNotify();
@@ -161,46 +168,56 @@ class SmartConnectController extends ChangeNotifier {
           return;
         }
 
-        if (strategy.isCloudflareRoute) {
-          triedCloudflareIds.add(strategy.id);
+        if (strategy.isWorkerRoute) {
+          triedWorkerIds.add(strategy.id);
+        }
+        if (strategy.isWarpOrMasqueRoute) {
+          triedWarpMasqueIds.add(strategy.id);
         }
 
-        // On-demand lightweight scan: runs at most once, right after all eligible
-        // Cloudflare routes fail and before falling back to Serverless/Psiphon/Tor.
-        final allCloudflareFailed =
-            cloudflareIds.isNotEmpty &&
-            triedCloudflareIds.length == cloudflareIds.length;
-        if (allCloudflareFailed && !scanAttempted && ScannerChannel.isSupported) {
-          scanAttempted = true;
-          final scanTarget = _pickScanTarget(state, queue);
-          if (scanTarget == null) {
-            logger.warn(
-              'Cloudflare routes failed, but no VLESS/WARP scan target is configured',
-            );
-          } else {
-            final retryStrategy = scanTarget.strategy;
-            final protoName = scanTarget.isVless ? 'vless' : 'warp';
-            final ips = await _runLightweightScan(
+        // Stage 1 on-demand scan: once all eligible Worker strategies fail,
+        // scan VLESS IPs, prioritize them at the front of vless.cleanIps, and
+        // retry both worker_fragment and worker_normal.
+        final allWorkerFailed =
+            workerIds.isNotEmpty && triedWorkerIds.length == workerIds.length;
+        if (allWorkerFailed &&
+            !vlessScanAttempted &&
+            ScannerChannel.isSupported &&
+            SmartStrategies.isWorkerReady(state)) {
+          vlessScanAttempted = true;
+          final ips = await _runLightweightScan(
+            state,
+            protocol: ScanProtocol.vless,
+            mode: 'fragment',
+            port: 443,
+            timeout: _vlessScanTimeout,
+            runId: runId,
+          );
+          if (_isStale(runId)) return;
+
+          if (ips.isNotEmpty) {
+            final added = _installScannedIPsWithPriority(
               state,
-              isVless: scanTarget.isVless,
-              runId: runId,
+              ips,
+              protocol: 'vless',
+              port: 443,
             );
-            if (_isStale(runId)) return;
+            logger.info(
+              'Prioritized ${ips.length} scanned IP(s) ($added new) at front of vless.cleanIps',
+            );
 
-            if (ips.isNotEmpty) {
-              final added = state.installScannedIPs(
-                ips,
-                protocol: protoName,
-                port: scanTarget.port,
-              );
-              logger.info(
-                'Installed $added new IP(s) from ${ips.length} scanned ($protoName:${scanTarget.port}); retrying ${retryStrategy.id}',
-              );
-
+            for (final retryStrategy in const [
+              SmartStrategies.workerFragment,
+              SmartStrategies.workerNormal,
+            ]) {
+              if (_isStale(runId)) return;
               _activeStrategyTitleFa = retryStrategy.titleFa;
               _statusMessageFa =
                   '${ips.length} آی‌پی سالم پیدا شد؛ تلاش مجدد با ${retryStrategy.titleFa}…';
               _safeNotify();
+              logger.info(
+                'Post-scan retry: ${retryStrategy.id} with prioritized clean IPs',
+              );
 
               final retryConnected = await _tryStrategy(
                 state,
@@ -215,7 +232,70 @@ class SmartConnectController extends ChangeNotifier {
                 _lastFailureFa = null;
                 _statusMessageFa = 'متصل شد با ${retryStrategy.titleFa}';
                 logger.ok(
-                  'Connected after scan via ${retryStrategy.id} (ping=${state.pingMs}ms, total=${_formatElapsed(totalWatch.elapsed)}, cached=$networkKey)',
+                  'Connected after VLESS scan via ${retryStrategy.id} (ping=${state.pingMs}ms, total=${_formatElapsed(totalWatch.elapsed)}, cached=$networkKey)',
+                );
+                return;
+              }
+            }
+          }
+        }
+
+        // Stage 2 on-demand scan: once all eligible WARP/MASQUE strategies fail,
+        // run a separate lightweight scan (15s, outputCount=3) for WARP or MASQUE,
+        // prioritize fresh endpoints at the front, and retry the scanned route.
+        final allWarpMasqueFailed =
+            warpMasqueIds.isNotEmpty &&
+            triedWarpMasqueIds.length == warpMasqueIds.length;
+        if (allWarpMasqueFailed &&
+            !warpMasqueScanAttempted &&
+            ScannerChannel.isSupported) {
+          warpMasqueScanAttempted = true;
+          final target = _pickWarpOrMasqueScanTarget(state, queue);
+          if (target != null) {
+            final ips = await _runLightweightScan(
+              state,
+              protocol: target.protocol,
+              mode: target.scanMode,
+              port: target.port,
+              timeout: _warpMasqueScanTimeout,
+              runId: runId,
+            );
+            if (_isStale(runId)) return;
+
+            if (ips.isNotEmpty) {
+              final added = _installScannedIPsWithPriority(
+                state,
+                ips,
+                protocol: target.installProtocol,
+                port: target.port,
+              );
+              logger.info(
+                'Prioritized ${ips.length} scanned endpoint(s) ($added new) at front of ${target.installProtocol}.endpoints',
+              );
+
+              final retryStrategy = target.retryStrategy;
+              _activeStrategyTitleFa = retryStrategy.titleFa;
+              _statusMessageFa =
+                  '${ips.length} اندپوینت سالم پیدا شد؛ تلاش مجدد با ${retryStrategy.titleFa}…';
+              _safeNotify();
+              logger.info(
+                'Post-scan retry: ${retryStrategy.id} with prioritized endpoints',
+              );
+
+              final retryConnected = await _tryStrategy(
+                state,
+                retryStrategy,
+                runId,
+              );
+              if (_isStale(runId)) return;
+
+              if (retryConnected) {
+                await cache.saveLastStrategyId(networkKey, retryStrategy.id);
+                if (_isStale(runId)) return;
+                _lastFailureFa = null;
+                _statusMessageFa = 'متصل شد با ${retryStrategy.titleFa}';
+                logger.ok(
+                  'Connected after ${target.protocol.wireName} scan via ${retryStrategy.id} (ping=${state.pingMs}ms, total=${_formatElapsed(totalWatch.elapsed)}, cached=$networkKey)',
                 );
                 return;
               }
@@ -318,28 +398,77 @@ class SmartConnectController extends ChangeNotifier {
     super.dispose();
   }
 
-  ({bool isVless, int port, SmartStrategy strategy})? _pickScanTarget(
+  /// Installs [ips] via [AppState.installScannedIPs] and promotes them to the
+  /// front of the setting list so Xray's balancer fallback (`proxy-2` for VLESS,
+  /// `proxy-1` for WARP/MASQUE) immediately uses the freshest low-latency IP.
+  int _installScannedIPsWithPriority(
     AppState state,
-    List<SmartStrategy> queue,
-  ) {
-    final hasWorker =
-        SmartStrategies.isWorkerReady(state) &&
-        queue.any((s) => s.id == SmartStrategies.workerFragmentId);
-    if (hasWorker) {
-      return (
-        isVless: true,
-        port: 443,
-        strategy: SmartStrategies.workerFragment,
-      );
+    List<String> ips, {
+    required String protocol,
+    required int port,
+  }) {
+    final added = state.installScannedIPs(ips, protocol: protocol, port: port);
+    final path = switch (protocol) {
+      'vless' => 'vless.cleanIps',
+      'warp' => 'warp.endpoints',
+      'masque' => 'masque.endpoints',
+      _ => null,
+    };
+    if (path == null) return added;
+
+    final formattedFresh = <String>[];
+    final seen = <String>{};
+    for (final ip in ips) {
+      final entry = protocol == 'vless'
+          ? ip
+          : (ip.contains(':') ? '[$ip]:$port' : '$ip:$port');
+      if (seen.add(entry)) {
+        formattedFresh.add(entry);
+      }
     }
+    if (formattedFresh.isEmpty) return added;
+
+    final current = state.readList(path);
+    final reordered = <String>[
+      ...formattedFresh,
+      for (final existing in current)
+        if (!seen.contains(existing)) existing,
+    ];
+    state.write(path, reordered);
+    return added;
+  }
+
+  ({
+    ScanProtocol protocol,
+    String scanMode,
+    String installProtocol,
+    int port,
+    SmartStrategy retryStrategy,
+  })?
+  _pickWarpOrMasqueScanTarget(AppState state, List<SmartStrategy> queue) {
     final hasWarp =
         state.profile.warp.account != null &&
         queue.any((s) => s.id == SmartStrategies.warpObfuscatedId);
     if (hasWarp) {
       return (
-        isVless: false,
+        protocol: ScanProtocol.warp,
+        scanMode: 'noise',
+        installProtocol: 'warp',
         port: 2408,
-        strategy: SmartStrategies.warpObfuscated,
+        retryStrategy: SmartStrategies.warpObfuscated,
+      );
+    }
+    final hasMasque =
+        state.profile.masque.account != null &&
+        queue.any((s) => s.id == SmartStrategies.masqueObfuscatedId);
+    if (hasMasque) {
+      final isH3 = state.profile.masque.transport == 'h3';
+      return (
+        protocol: isH3 ? ScanProtocol.masqueH3 : ScanProtocol.masqueH2,
+        scanMode: isH3 ? 'noise' : 'fragment',
+        installProtocol: 'masque',
+        port: 443,
+        retryStrategy: SmartStrategies.masqueObfuscated,
       );
     }
     return null;
@@ -382,20 +511,28 @@ class SmartConnectController extends ChangeNotifier {
 
     if (outcome != _ConnectOutcome.connected) {
       final err = state.error?.trim() ?? '';
+      final detail = state.exitDetail?.trim() ?? '';
+      final detailText = detail.isEmpty ? 'none' : detail;
+      final statusName = state.status.name;
+      final pingText = state.pingMs?.toString() ?? 'null';
+
       if (err.toLowerCase().contains('vpn permission')) {
         throw const _PermissionDeniedAbort();
       }
       if (outcome == _ConnectOutcome.timedOut) {
         logger.warn(
-          '${strategy.id} timed out after ${_formatElapsed(watch.elapsed)}',
+          '${strategy.id} timed out after ${_formatElapsed(watch.elapsed)} '
+          '(status=$statusName, detail=$detailText, pingMs=$pingText, error=${err.isEmpty ? 'none' : err})',
         );
       } else if (err.isNotEmpty) {
         logger.err(
-          '${strategy.id} failed in ${_formatElapsed(watch.elapsed)}: $err',
+          '${strategy.id} failed in ${_formatElapsed(watch.elapsed)} '
+          '(status=$statusName, pingMs=$pingText): $err',
         );
       } else {
         logger.warn(
-          '${strategy.id} disconnected in ${_formatElapsed(watch.elapsed)} without error',
+          '${strategy.id} disconnected in ${_formatElapsed(watch.elapsed)} '
+          '(status=$statusName, detail=$detailText, pingMs=$pingText, error=none)',
         );
       }
       await _ensureDisconnected(state, runId);
@@ -423,7 +560,7 @@ class SmartConnectController extends ChangeNotifier {
     }
 
     logger.warn(
-      '${strategy.id} testPing failed (pingMs=${ping ?? 'null'}, status=${state.status.name}); disconnecting',
+      '${strategy.id} testPing failed (pingMs=${ping ?? 'null'}, status=${state.status.name}, error=${state.error ?? 'none'}); disconnecting',
     );
     _statusMessageFa = 'پاسخ پینگ ${strategy.titleFa} ناموفق بود؛ تغییر مسیر…';
     _safeNotify();
@@ -525,7 +662,10 @@ class SmartConnectController extends ChangeNotifier {
     final connectFuture = state.connect();
     unawaited(
       connectFuture.whenComplete(() {
-        if (!completer.isCompleted && state.status == VpnStatus.disconnected) {
+        if (completer.isCompleted) return;
+        if (state.status == VpnStatus.connected) {
+          finish(_ConnectOutcome.connected);
+        } else if (state.status == VpnStatus.disconnected) {
           finish(_ConnectOutcome.failed);
         }
       }),
@@ -536,25 +676,34 @@ class SmartConnectController extends ChangeNotifier {
 
   Future<List<String>> _runLightweightScan(
     AppState state, {
-    required bool isVless,
+    required ScanProtocol protocol,
+    required String mode,
+    required int port,
+    required Duration timeout,
     required int runId,
   }) async {
     // Native CoreManager requires VPN to be completely DISCONNECTED before scanning.
     final disconnected = await _ensureDisconnected(state, runId);
     if (!disconnected || _isStale(runId)) return const [];
 
-    final protoName = isVless ? 'vless' : 'warp';
-    final port = isVless ? 443 : 2408;
+    final protoName = protocol.wireName;
 
     _isScanning = true;
-    _activeStrategyTitleFa = isVless ? 'اسکنر کلودفلر' : 'اسکنر وارپ';
-    _statusMessageFa = isVless
-        ? 'جستجوی سریع IP سالم کلودفلر…'
-        : 'جستجوی سریع اندپوینت سالم WARP…';
+    _activeStrategyTitleFa = switch (protocol) {
+      ScanProtocol.vless => 'اسکنر کلودفلر',
+      ScanProtocol.warp => 'اسکنر وارپ',
+      ScanProtocol.masqueH2 || ScanProtocol.masqueH3 => 'اسکنر ماسک',
+    };
+    _statusMessageFa = switch (protocol) {
+      ScanProtocol.vless => 'جستجوی سریع IP سالم کلودفلر…',
+      ScanProtocol.warp => 'جستجوی سریع اندپوینت سالم WARP…',
+      ScanProtocol.masqueH2 ||
+      ScanProtocol.masqueH3 => 'جستجوی سریع اندپوینت سالم MASQUE…',
+    };
     _safeNotify();
 
     logger.info(
-      'Starting quick $protoName scan (port=$port, probes=24, output=3, timeout=${_scanHardTimeout.inSeconds}s)',
+      'Starting quick $protoName scan (mode=$mode, port=$port, probes=24, output=3, timeout=${timeout.inSeconds}s)',
     );
 
     final scanWatch = Stopwatch()..start();
@@ -564,36 +713,45 @@ class SmartConnectController extends ChangeNotifier {
     var stopRequested = false;
 
     try {
-      final cidrs = await ScannerAssets.loadCidrs(warpLike: !isVless);
+      final cidrs = await ScannerAssets.loadCidrs(
+        warpLike: protocol.isWarpLike,
+      );
       if (_isStale(runId)) return const [];
 
-      final protocol = isVless ? ScanProtocol.vless : ScanProtocol.warp;
-      final mode = isVless ? 'fragment' : 'noise';
       final builder = state.builder;
-      final sni = isVless
-          ? builder.scannerDomain(masque: false)
-          : 'engage.cloudflareclient.com';
+      final sni = protocol == ScanProtocol.warp
+          ? 'engage.cloudflareclient.com'
+          : builder.scannerDomain(masque: protocol.isMasque);
       final outbound = builder.scannerOutbound(
-        protocol: protocol.wireName,
+        protocol: protoName,
         mode: mode,
         domain: sni,
         port: port,
       );
-      final modeData = isVless
-          ? <String, dynamic>{
-              'fragments': state.profile.fragments
-                  .map((item) => item.toJson())
-                  .toList(),
-            }
-          : <String, dynamic>{
-              'noises': state.profile.udpNoises
-                  .map((item) => item.toJson())
-                  .toList(),
-              'noiseReset': state.profile.udpNoiseReset.toJson(),
-            };
+      final masque = state.profile.masque;
+      final modeData = switch (protocol) {
+        ScanProtocol.vless => <String, dynamic>{
+          'fragments': state.profile.fragments
+              .map((item) => item.toJson())
+              .toList(),
+        },
+        ScanProtocol.warp => <String, dynamic>{
+          'noises': state.profile.udpNoises
+              .map((item) => item.toJson())
+              .toList(),
+          'noiseReset': state.profile.udpNoiseReset.toJson(),
+        },
+        ScanProtocol.masqueH3 => <String, dynamic>{
+          'noises': masque.udpNoises.map((item) => item.toJson()).toList(),
+          'noiseReset': masque.udpNoiseReset.toJson(),
+        },
+        ScanProtocol.masqueH2 => <String, dynamic>{
+          'fragments': masque.fragments.map((item) => item.toJson()).toList(),
+        },
+      };
 
       final options = <String, dynamic>{
-        'protocol': protocol.wireName,
+        'protocol': protoName,
         'mode': mode,
         'sni': sni,
         'port': port,
@@ -665,7 +823,7 @@ class SmartConnectController extends ChangeNotifier {
         },
       );
 
-      hardTimer = Timer(_scanHardTimeout, requestStop);
+      hardTimer = Timer(timeout, requestStop);
       _cancelSignal?.future.then((_) {
         if (done.isCompleted) return;
         requestStop();

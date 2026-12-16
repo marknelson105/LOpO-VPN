@@ -19,14 +19,15 @@ class SmartStrategy {
     this.variant,
     this.masqueVariant,
     this.serverlessMode,
-    this.connectTimeout = const Duration(seconds: 12),
+    this.connectTimeout = const Duration(seconds: 15),
   });
 
-  /// True for Cloudflare-backed routes that benefit from the IP/endpoint scanner.
-  bool get isCloudflareRoute =>
-      mode == ConnectionMode.worker ||
-      mode == ConnectionMode.masque ||
-      mode == ConnectionMode.warp;
+  /// True for Cloudflare Worker (VLESS) routes.
+  bool get isWorkerRoute => mode == ConnectionMode.worker;
+
+  /// True for Cloudflare WARP / MASQUE routes.
+  bool get isWarpOrMasqueRoute =>
+      mode == ConnectionMode.warp || mode == ConnectionMode.masque;
 
   /// Applies this strategy's mode and sub-mode settings onto [state].
   void applyTo(AppState state) {
@@ -46,8 +47,10 @@ class SmartStrategy {
 /// Default Iran-optimized Smart Connect strategy chain and eligibility checks.
 abstract final class SmartStrategies {
   static const workerFragmentId = 'worker_fragment';
+  static const workerNormalId = 'worker_normal';
   static const masqueObfuscatedId = 'masque_obfuscated';
   static const warpObfuscatedId = 'warp_obfuscated';
+  static const serverlessPacketId = 'serverless_packet';
   static const serverlessDfId = 'serverless_df';
   static const psiphonId = 'psiphon';
   static const torId = 'tor';
@@ -57,7 +60,15 @@ abstract final class SmartStrategies {
     titleFa: 'کلودفلر (VLESS · فرگمنت)',
     mode: ConnectionMode.worker,
     variant: ConnectionVariant.fragment,
-    connectTimeout: Duration(seconds: 12),
+    connectTimeout: Duration(seconds: 15),
+  );
+
+  static const workerNormal = SmartStrategy(
+    id: workerNormalId,
+    titleFa: 'کلودفلر (VLESS · معمولی)',
+    mode: ConnectionMode.worker,
+    variant: ConnectionVariant.normal,
+    connectTimeout: Duration(seconds: 15),
   );
 
   static const masqueObfuscated = SmartStrategy(
@@ -65,7 +76,7 @@ abstract final class SmartStrategies {
     titleFa: 'ماسک (MASQUE · مبهم‌سازی)',
     mode: ConnectionMode.masque,
     masqueVariant: MasqueVariant.obfuscated,
-    connectTimeout: Duration(seconds: 12),
+    connectTimeout: Duration(seconds: 15),
   );
 
   static const warpObfuscated = SmartStrategy(
@@ -73,6 +84,14 @@ abstract final class SmartStrategies {
     titleFa: 'وارپ (WARP · مبهم‌سازی)',
     mode: ConnectionMode.warp,
     variant: ConnectionVariant.obfuscated,
+    connectTimeout: Duration(seconds: 15),
+  );
+
+  static const serverlessPacket = SmartStrategy(
+    id: serverlessPacketId,
+    titleFa: 'بدون سرور (پکت)',
+    mode: ConnectionMode.serverless,
+    serverlessMode: ServerlessMode.packet,
     connectTimeout: Duration(seconds: 12),
   );
 
@@ -81,28 +100,30 @@ abstract final class SmartStrategies {
     titleFa: 'بدون سرور (دامین فرانتینگ)',
     mode: ConnectionMode.serverless,
     serverlessMode: ServerlessMode.domainFronting,
-    connectTimeout: Duration(seconds: 10),
+    connectTimeout: Duration(seconds: 12),
   );
 
   static const psiphon = SmartStrategy(
     id: psiphonId,
     titleFa: 'سایفون (Psiphon)',
     mode: ConnectionMode.psiphon,
-    connectTimeout: Duration(seconds: 18),
+    connectTimeout: Duration(seconds: 28),
   );
 
   static const tor = SmartStrategy(
     id: torId,
     titleFa: 'تور (Tor)',
     mode: ConnectionMode.tor,
-    connectTimeout: Duration(seconds: 25),
+    connectTimeout: Duration(seconds: 45),
   );
 
   /// Full ordered priority chain before filtering by current [AppState] readiness.
   static const List<SmartStrategy> defaultChain = [
     workerFragment,
+    workerNormal,
     masqueObfuscated,
     warpObfuscated,
+    serverlessPacket,
     serverlessDf,
     psiphon,
     tor,
